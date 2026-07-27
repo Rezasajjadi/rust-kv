@@ -5,12 +5,11 @@ use std::sync::{Arc, RwLock};
 use serde::{Serialize, Deserialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+use std::env;
 #[derive(Serialize, Deserialize, Debug)]
 enum Command {
     Set { key: String, value: String },
 }
-
 #[derive(Clone)]
 struct KvStore {
     db: Arc<RwLock<HashMap<String, String>>>,
@@ -69,25 +68,39 @@ impl KvStore {
         }
     }
 }
+async fn replicate_to_slave(replica_port: &str, command_str: &str) {
+    if let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{}", replica_port)).await {
+        let _ = stream.write_all(command_str.as_bytes()).await;
+    }
+}
 
-async fn handle_client(mut socket: TcpStream, store: KvStore) {
+async fn handle_client(mut socket: TcpStream, store: KvStore, replica_port: Option<String>) {
     let mut buffer = [0; 1024];
+
     loop {
         let bytes_read = match socket.read(&mut buffer).await {
-            Ok(0) => return, // کلاینت دیسکانکت شده است
+            Ok(0) => return,
             Ok(n) => n,
             Err(_) => return,
         };
+
         let request = String::from_utf8_lossy(&buffer[..bytes_read]);
         let trimmed_req = request.trim();
+
         let parts: Vec<&str> = trimmed_req.split_whitespace().collect();
         if parts.is_empty() { continue; }
+
         let response = match parts[0].to_uppercase().as_str() {
             "SET" => {
                 if parts.len() >= 3 {
                     let key = parts[1].to_string();
                     let value = parts[2..].join(" ");
                     store.set(key, value);
+
+                    if let Some(ref port) = replica_port {
+                        replicate_to_slave(port, trimmed_req).await;
+                    }
+
                     "OK\n".to_string()
                 } else {
                     "ERR: Usage: SET <key> <value>\n".to_string()
@@ -103,27 +116,36 @@ async fn handle_client(mut socket: TcpStream, store: KvStore) {
                     "ERR: Usage: GET <key>\n".to_string()
                 }
             }
-            _ => "ERR: Unknown command. Use GET or SET\n".to_string(),
+            _ => "ERR: Unknown command\n".to_string(),
         };
+
         if socket.write_all(response.as_bytes()).await.is_err() {
             break;
         }
     }
 }
-
 #[tokio::main]
 async fn main() {
-    let log_file_path = "kv_log.json";
-    let store = KvStore::new(log_file_path);
+    let args: Vec<String> = env::args().collect();
 
-    let listener = TcpListener::bind("127.0.0.1:4000").await.unwrap();
-    println!("🚀 Rust Key-Value Server is running on 127.0.0.1:4000");
+    let my_port = args.get(1).map(|s| s.as_str()).unwrap_or("4000");
+    let replica_port = args.get(2).cloned();
 
+    let log_file_path = format!("kv_log_{}.json", my_port);
+    let store = KvStore::new(&log_file_path);
+
+    let listener = TcpListener::bind(format!("127.0.0.1:{}", my_port)).await.unwrap();
+    println!("🚀 Server is running on 127.0.0.1:{}", my_port);
+    if let Some(ref port) = replica_port {
+        println!("🔗 Replication active: Forwarding writes to Replica on port {}", port);
+    }
     loop {
         let (socket, _) = listener.accept().await.unwrap();
         let store_clone = store.clone();
+        let rep_port_clone = replica_port.clone();
+
         tokio::spawn(async move {
-            handle_client(socket, store_clone).await;
+            handle_client(socket, store_clone, rep_port_clone).await;
         });
     }
 }
